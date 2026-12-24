@@ -1532,6 +1532,7 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1596,6 +1597,19 @@ int main(int argc, char** argv) {
                     std::cerr << "Unknown --vision-mode value (expected auto, cpu, or gpu)\n";
                     return 2;
                 }
+            } else if (a == "--cvec" && i + 1 < argc) {
+                opts.cvec_path = argv[++i];
+            } else if (a == "--cvec-scale" && i + 1 < argc) {
+                opts.cvec_scale = std::stof(argv[++i]);
+            } else if (a == "--cvec-layers" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                const auto colon = v.find(':');
+                if (colon == std::string::npos) {
+                    std::cerr << "--cvec-layers expects FIRST:LAST, got '" << v << "'\n";
+                    return 2;
+                }
+                opts.cvec_first = std::stoi(v.substr(0, colon));
+                opts.cvec_last = std::stoi(v.substr(colon + 1));
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
             } else if (a == "--gpus" && i + 1 < argc) {

@@ -87,6 +87,13 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    // Control vector (cvec, project mode): GGUF "controlvector" file with one
+    // F32 direction per layer. Empty = off (default path unchanged). Applied
+    // after each layer in [cvec_first, cvec_last] FFN residual write.
+    std::string cvec_path;
+    float cvec_scale = 1.0f;
+    int cvec_first = 1;
+    int cvec_last = 51;
 };
 
 struct BatchSlotStep {

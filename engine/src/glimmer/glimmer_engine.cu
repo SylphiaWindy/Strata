@@ -10,6 +10,7 @@
 #endif
 
 #include "glimmer_ada_attn.cuh"
+#include "glimmer_cvec.hpp"
 #include "glimmer_ada_sm89.cuh"
 #include "glimmer_ampere_sm86.cuh"
 #include "glimmer_attn70.cuh"
@@ -1512,6 +1513,69 @@ struct GlimmerEngine::Impl {
     bool h_tok_busy = false;
 
     DeviceWorkspace ws[2];
+    // Control vector (cvec, project mode). Host directions are loaded in the
+    // Impl constructor; device copies are uploaded eagerly after probing.
+    GlimmerCvec cvec;
+    float* cvec_dev[2] = {nullptr, nullptr};
+
+    void load_cvec_from_options() {
+        if (options.cvec_path.empty()) return;
+        std::string err;
+        if (!load_glimmer_cvec(options.cvec_path, options.cvec_first, options.cvec_last,
+                               options.cvec_scale, cvec, err)) {
+            throw std::runtime_error(err);
+        }
+        if (!cvec.active()) {
+            std::fprintf(stderr, "strata-glimmer: cvec loaded but inactive (scale 0 or no directions)\n");
+        } else {
+            std::fprintf(stderr, "strata-glimmer: cvec project layers %d-%d scale %g\n",
+                         cvec.first, cvec.last, cvec.scale);
+        }
+    }
+
+    // Upload the host directions to `dev` (once). Returns the device pointer
+    // for the direction of `layer`, or nullptr when cvec does not cover it.
+    const float* cvec_dir_for(int dev, int layer) {
+        if (!cvec.covers(layer) || dev < 0 || dev > 1) return nullptr;
+        if (cvec_dev[dev] == nullptr) {
+            int cur = 0;
+            (void)cudaGetDevice(&cur);
+            if (cur != dev) (void)cudaSetDevice(dev);
+            GLIMMER_CUDA_CHECK(cudaMalloc(&cvec_dev[dev],
+                cvec.directions.size() * sizeof(float)));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(cvec_dev[dev], cvec.directions.data(),
+                cvec.directions.size() * sizeof(float), cudaMemcpyHostToDevice));
+            if (cur != dev) (void)cudaSetDevice(cur);
+        }
+        return cvec_dev[dev] + static_cast<size_t>(layer - 1) * GlimmerCvec::kWidth;
+    }
+
+    // Project the cvec direction out of w.res, then recompute w.x_norm (and
+    // the Q8_1 form of it when emit_next_q8) from the projected residual --
+    // the fused residual-rmsnorm kernels computed them from the unprojected
+    // residual, so they must be redone here (same pre_eps as the next norm).
+    void apply_cvec(DeviceWorkspace& w, int l, int T, const float* next_w,
+                    bool emit_next_q8) {
+        int dev = 0;
+        (void)cudaGetDevice(&dev); // callers run on w's device
+        const float* dir = cvec_dir_for(dev, l);
+        if (dir == nullptr) return;
+        kernels::launch_cvec_project(w.res, dir, cvec.scale, T, cfg_n_embd(), w.stream);
+        if (emit_next_q8) {
+            kernels::launch_rmsnorm_q8_1(w.res, next_w, w.x_norm,
+                reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                T, cfg_n_embd(), model.cfg.rms_eps, w.stream);
+            w.q8_1_valid = true;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+        } else {
+            kernels::launch_rmsnorm(w.res, next_w, w.x_norm, T, cfg_n_embd(),
+                                    model.cfg.rms_eps, w.stream);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+        }
+    }
+    int cfg_n_embd() const { return model.cfg.n_embd; }
+
     PinnedBuf<float> h_emb;
     PinnedBuf<float> h_batch_logits;
     size_t h_batch_logits_cap = 0;
@@ -1833,6 +1897,7 @@ struct GlimmerEngine::Impl {
         if (parallel_slots > 1 && opts.gpus > 1) {
             throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
         }
+        load_cvec_from_options(); // host-only; device copies upload lazily
         // Match T=1 and T=16 Global KV split count (32) on <= 32K contexts for tighter greedy parity.
         kv_splits_t1 = flags.has_kv_splits_t1
                            ? std::clamp(flags.kv_splits_t1, 1, DeviceWorkspace::kMaxKvSplits)
@@ -1897,6 +1962,11 @@ struct GlimmerEngine::Impl {
                 eff_total = std::min<uint64_t>(eff_total, vram_cap_override_bytes);
             }
             preq.vram_bytes[d] = (eff_total > 0) ? eff_total : static_cast<uint64_t>(total_b);
+        }
+        // Upload cvec directions eagerly: lazy upload during a CUDA Graph
+        // capture would fail (cudaMalloc is not capturable).
+        if (cvec.active()) {
+            for (int d = 0; d < opts.gpus; ++d) (void)cvec_dir_for(d, cvec.first);
         }
 
         // Auto-enable pre-Ampere (Turing / Volta / Pascal) optimal paths out of the box (zero env vars).
@@ -2975,6 +3045,7 @@ struct GlimmerEngine::Impl {
             if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
             if (ws[d].copy_out_stream) cudaStreamSynchronize(ws[d].copy_out_stream);
             if (ws[d].copy_in_stream) cudaStreamSynchronize(ws[d].copy_in_stream);
+            if (cvec_dev[d]) { cudaFree(cvec_dev[d]); cvec_dev[d] = nullptr; }
         }
         cudaSetDevice(0);
         cond_loop.reset();
@@ -4975,6 +5046,7 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
+            apply_cvec(w, l, T, next_w, emit_next_q8);
             return;
         }
 
@@ -5091,6 +5163,7 @@ struct GlimmerEngine::Impl {
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
+        apply_cvec(w, l, T, next_w, emit_next_q8);
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_cpu_y_consumed[slot].get(), w.stream));
         w.slot_y_consumed_pending[slot] = true;
     }

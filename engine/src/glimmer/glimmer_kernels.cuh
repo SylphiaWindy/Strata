@@ -341,6 +341,37 @@ inline void launch_residual_rmsnorm(float* res, const float* branch, const float
     launch_residual_rmsnorm(res, branch, post_w, next_w, out_norm, T, n_embd, 1e-8f, eps, s);
 }
 
+// Control vector (cvec), project mode only (ported from the muse-glimmer15-sm86
+// fork's glimmer15 project_row): res[T, n_embd] -= scale * (res . v) * v, with
+// v a unit direction row. One block per row; 256 threads, warp-shuffle dot.
+__global__ void k_cvec_project(float* __restrict__ res, const float* __restrict__ dir,
+                               float scale, int n_embd) {
+    const int row = blockIdx.x;
+    float* rr = res + static_cast<size_t>(row) * static_cast<size_t>(n_embd);
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) dot += rr[i] * dir[i];
+    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+    __shared__ float warp_dots[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_dots[warp] = dot;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? warp_dots[lane] : 0.0f;
+        for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (lane == 0) warp_dots[0] = v;
+    }
+    __syncthreads();
+    const float factor = scale * warp_dots[0];
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) rr[i] -= factor * dir[i];
+}
+
+inline void launch_cvec_project(float* res, const float* dir, float scale,
+                                int T, int n_embd, cudaStream_t s) {
+    if (T <= 0 || n_embd <= 0 || res == nullptr || dir == nullptr) return;
+    k_cvec_project<<<static_cast<unsigned>(T), 256, 0, s>>>(res, dir, scale, n_embd);
+}
+
 // Portable cache-streaming (evict-first in L1/L2) global load helpers so long-context KV scans
 // do not thrash L2 weight/activation caches. Uses scalar/uint2/uint32_t intrinsics for full
 // CUDA 11/12/13 & SM70-SM121 overload portability.
